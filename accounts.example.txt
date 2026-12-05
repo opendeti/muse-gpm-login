@@ -1,0 +1,4 @@
+# Format: email|password|totp_secret|[optional_proxy]|[optional_account_id]
+# Lines starting with # are ignored.
+# Copy this file to accounts.txt (gitignored) before running.
+user1@gmail.com|YourPasswordHere|JBSWY3DPEHPK3PXP|

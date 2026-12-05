@@ -1,0 +1,28 @@
+{
+  "name": "@deti/muse-gpm-login",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "GPMLogin MCP + Playwright CDP login helper to sign into Meta Muse (muse.ai) with 2FA and transfer sealed sessions to Deti Admin via Deti Bridge.",
+  "homepage": "https://github.com/opendeti/muse-gpm-login",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/opendeti/muse-gpm-login.git"
+  },
+  "scripts": {
+    "status": "node src/cli.mjs status",
+    "sync-profiles": "node src/cli.mjs sync-profiles",
+    "login": "node src/cli.mjs login",
+    "login:all": "node src/cli.mjs login --all --concurrency 4",
+    "push": "node src/cli.mjs push",
+    "totp": "node src/cli.mjs totp",
+    "flow-attach": "node src/cli.mjs flow-attach",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "^1.59.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

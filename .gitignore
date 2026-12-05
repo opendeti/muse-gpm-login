@@ -1,0 +1,9 @@
+node_modules/
+accounts.txt
+*.accounts.txt
+google-accounts.txt
+output/
+.tmp/
+*.cookies.json
+*.log
+.env*

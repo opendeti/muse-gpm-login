@@ -347,3 +347,137 @@ test("flow-attach hands Deti the GPM browser's local debugging address only", as
   const refused = async () => ({ ok: false, status: 502, json: async () => ({ ok: false, reason: "notSignedIn", error: "x" }) });
   assert.deepEqual(await attachToDeti({ base: "b", cdpUrl: "c", accountId: "a", fetchImpl: refused }), { ok: false, reason: "notSignedIn", error: "x" });
 });
+
+test("GpmMcpClient deduplicates initialize under Promise.all and discoverDetiBridge/sealAndPostMuseSession support Deti v2 concurrent push", async () => {
+  let initCount = 0;
+  const gpmServer = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      const msg = JSON.parse(body);
+      res.setHeader("Content-Type", "application/json");
+      if (msg.method === "initialize") {
+        initCount += 1;
+        setTimeout(() => {
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { serverInfo: { name: "mock-gpm" } } }));
+        }, 15);
+        return;
+      }
+      if (msg.method === "tools/call") {
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { content: [{ type: "text", text: JSON.stringify({ data: { id: msg.params.arguments?.name || "ok" } }) }] },
+          }),
+        );
+        return;
+      }
+      res.statusCode = 400;
+      res.end();
+    });
+  });
+
+  const pair = makeDetiKeyPair();
+  const receivedAccounts = [];
+  const detiV2Server = http.createServer((req, res) => {
+    if (req.headers.authorization !== "Bearer secret-v2") {
+      res.statusCode = 401;
+      res.end(JSON.stringify({ ok: false, error: "unauthorized" }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/api/media-providers/session-key") {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ ok: true, key: pair.text, fingerprint: pair.fingerprint, ttlMs: 600_000 }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/api/media-providers/muse-ai/session") {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        const payload = JSON.parse(body);
+        const opened = openSealedSession(pair, payload.session);
+        receivedAccounts.push({ accountId: payload.accountId, site: opened.site });
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ ok: true, login: { status: "done", accountId: payload.accountId } }));
+      });
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+
+  await Promise.all([
+    new Promise((resolve) => gpmServer.listen(0, "127.0.0.1", resolve)),
+    new Promise((resolve) => detiV2Server.listen(0, "127.0.0.1", resolve)),
+  ]);
+  try {
+    const client = new GpmMcpClient({ url: `http://127.0.0.1:${gpmServer.address().port}/mcp` });
+    const existingMap = new Map();
+    const synced = await Promise.all([
+      client.ensureProfile({ name: "muse-a1", groupId: "g1", existingMap }),
+      client.ensureProfile({ name: "muse-a2", groupId: "g1", existingMap }),
+      client.ensureProfile({ name: "muse-a3", groupId: "g1", existingMap }),
+    ]);
+    assert.equal(initCount, 1);
+    assert.equal(synced.length, 3);
+
+    const base = `http://127.0.0.1:${detiV2Server.address().port}`;
+    const bridge = await discoverDetiBridge({ detiUrl: base, detiToken: "secret-v2" });
+    assert.equal(bridge?.apiVersion, "v2");
+    assert.equal(bridge?.sessionPath, "/api/media-providers/muse-ai/session");
+
+    const futureExp = Math.floor(Date.now() / 1000) + 3600;
+    const sampleCookies = [{ name: "c_user", value: "1", domain: ".meta.com", path: "/", expires: futureExp, secure: true }];
+    const pushed = await Promise.all(
+      ["acc1", "acc2", "acc3"].map((accountId) =>
+        sealAndPostMuseSession({
+          base: bridge.base,
+          key: bridge.key,
+          fingerprint: bridge.fingerprint,
+          sessionPath: bridge.sessionPath,
+          authHeader: bridge.authHeader,
+          cookies: sampleCookies,
+          accountId,
+          label: `${accountId}@gmail.com`,
+        }),
+      ),
+    );
+    assert.ok(pushed.every((r) => r.transferred && r.detiAccountId));
+    assert.deepEqual(
+      receivedAccounts.map((r) => r.accountId).sort(),
+      ["acc1", "acc2", "acc3"],
+    );
+  } finally {
+    gpmServer.close();
+    detiV2Server.close();
+  }
+});
+
+test("parseAccountsText handles non-2FA tempmail.plus inbox URLs and tempmail-plus extracts Meta login codes", async () => {
+  const { extractVerificationCodeFromEmail, isTempMailPlusAccount } = await import("../src/tempmail-plus.mjs");
+  const parsed = parseAccountsText(
+    [
+      "pauljonesag1722w@mailto.plus|Pass123!|https://tempmail.plus/en/#!",
+      "emilydaviscn8cyhz@merepost.com|Pass456!|https://tempmail.plus/en/#!|1.2.3.4:8080:u:p",
+    ].join("\n"),
+  );
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].totpSecret, "");
+  assert.equal(parsed[0].emailInboxUrl, "https://tempmail.plus/en/#!");
+  assert.equal(parsed[0].proxy, "");
+  assert.equal(parsed[1].totpSecret, "");
+  assert.equal(parsed[1].emailInboxUrl, "https://tempmail.plus/en/#!");
+  assert.equal(parsed[1].proxy, "1.2.3.4:8080:u:p");
+  assert.equal(isTempMailPlusAccount(parsed[0]), true);
+  assert.equal(isTempMailPlusAccount({ email: "demo@fexpost.com" }), true);
+  assert.equal(isTempMailPlusAccount({ email: "demo@gmail.com" }), false);
+
+  assert.equal(extractVerificationCodeFromEmail("Use code 908239 to log in", ""), "908239");
+  assert.equal(extractVerificationCodeFromEmail("Meta security", "Your confirmation code is 441827."), "441827");
+  assert.equal(extractVerificationCodeFromEmail("Meta", "", "<div>Verification code: <b>773201</b></div>"), "773201");
+});

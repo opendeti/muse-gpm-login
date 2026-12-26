@@ -51,12 +51,12 @@ function printHelp() {
   console.log(`Muse AI + GPMLogin MCP Login Tool
 
 Usage:
-  node src/cli.mjs status [--deti-url http://127.0.0.1:7979]
-  node src/cli.mjs sync-profiles [--file accounts.txt] [--group "Muse AI"] [--proxy <raw_proxy>] [--browser-version <ver>]
+  node src/cli.mjs status [--deti-url http://127.0.0.1:7979] [--deti-token <bearer>]
+  node src/cli.mjs sync-profiles [--file accounts.txt] [--group "Muse AI"] [--proxy <raw_proxy>] [--browser-version <ver>] [--concurrency 10]
   node src/cli.mjs totp <accountId|base32Secret> [--file accounts.txt] [--totp-source local|2fa-live]
   node src/cli.mjs inspect [--account <id>] [--file accounts.txt]
   node src/cli.mjs push [--account <id> | --accounts <id1,id2,...> | --all] [--file accounts.txt] [--output-dir output] [--deti-account <id>: with one --account, the Deti account it goes to]
-                        [--deti-url http://127.0.0.1:7979] [--delay-ms 1500]
+                        [--deti-url http://127.0.0.1:3840] [--deti-token <bearer>] [--concurrency 10] [--delay-ms 0]
   node src/cli.mjs login [--account <id> | --accounts <id1,id2,...> | --all] [--file accounts.txt] [--group "Muse AI"]
                          [--deti-url http://127.0.0.1:7979] [--transfer-mode auto|api|extension]
                          [--cdp-map path/to/cdp-map.json]
@@ -165,6 +165,7 @@ function selectAccounts(allAccounts, flags, accountsFile) {
 
 async function cmdStatus(flags) {
   const detiUrl = typeof flags["deti-url"] === "string" ? flags["deti-url"] : undefined;
+  const detiToken = typeof flags["deti-token"] === "string" ? flags["deti-token"] : undefined;
   const expectedDetiBase = resolveDetiBase(detiUrl) || DEFAULT_DETI_BASE;
   const gpm = new GpmMcpClient({ url: flags["gpm-url"], token: flags["gpm-token"] });
 
@@ -194,7 +195,7 @@ async function cmdStatus(flags) {
         };
       }
     })(),
-    discoverDetiBridge({ detiUrl }),
+    discoverDetiBridge({ detiUrl, detiToken }),
   ]);
 
   console.log(
@@ -230,26 +231,28 @@ async function cmdSyncProfiles(flags) {
   const browserVersion = typeof flags["browser-version"] === "string" ? flags["browser-version"] : undefined;
 
   const accounts = loadAccountsFile(accountsFile);
+  const concurrency = Math.max(1, Math.min(20, Number(flags.concurrency || Math.min(10, accounts.length || 1))));
   const gpm = new GpmMcpClient({ url: flags["gpm-url"], token: flags["gpm-token"] });
-  const group = await gpm.ensureGroup(groupName);
-  console.log(`GPMLogin group '${group.name}' ready (id: ${group.id}).`);
+  const [group, existingProfiles] = await Promise.all([gpm.ensureGroup(groupName), gpm.listProfiles("muse-")]);
+  const existingMap = new Map(existingProfiles.map((p) => [p.name, p]));
+  console.log(`GPMLogin group '${group.name}' ready (id: ${group.id}); syncing ${accounts.length} profiles (concurrency=${concurrency}).`);
 
-  const summary = [];
-  for (const acc of accounts) {
+  const summary = await runWithConcurrency(accounts, concurrency, async (acc) => {
     const { profile, created, updated } = await gpm.ensureProfile({
       name: acc.profileName,
       groupId: group.id,
       browserVersion,
       rawProxy: acc.proxy || globalProxy,
       note: `Muse AI account: ${acc.email}`,
+      existingMap,
     });
-    summary.push({
+    return {
       ...maskAccount(acc),
       profileId: profile.id,
       action: created ? "created" : updated ? "updated" : "reused",
       browser: profile.browser,
-    });
-  }
+    };
+  });
   console.log(JSON.stringify(summary, null, 2));
 }
 
@@ -302,15 +305,16 @@ async function cmdPush(flags) {
   const accountsFile = flags.file ? path.resolve(flags.file) : DEFAULT_ACCOUNTS_FILE;
   const outputDir = flags["output-dir"] ? path.resolve(flags["output-dir"]) : DEFAULT_OUTPUT_DIR;
   const detiUrl = typeof flags["deti-url"] === "string" ? flags["deti-url"] : undefined;
-  const delayMs = Math.max(0, Number(flags["delay-ms"] ?? 1500));
+  const detiToken = typeof flags["deti-token"] === "string" ? flags["deti-token"] : undefined;
+  const delayMs = Math.max(0, Number(flags["delay-ms"] ?? 0));
 
-  const bridge = await discoverDetiBridge({ detiUrl });
+  const bridge = await discoverDetiBridge({ detiUrl, detiToken });
   if (!bridge) {
     const expected = resolveDetiBase(detiUrl) || DEFAULT_DETI_BASE;
     throw new Error(`Deti Admin Bridge is not reachable at ${expected}. Start Deti first or pass --deti-url.`);
   }
 
-  console.log(`[bridge] Connected to Deti Admin at ${bridge.base} (key ${bridge.fingerprint}).`);
+  console.log(`[bridge] Connected to Deti Admin at ${bridge.base} (${bridge.apiVersion || "v1"}, key ${bridge.fingerprint}).`);
 
   let targets = [];
   if (fs.existsSync(accountsFile)) {
@@ -345,15 +349,20 @@ async function cmdPush(flags) {
     throw new Error(`No accounts file (${accountsFile}) and no --account / --accounts specified.`);
   }
 
-  const results = [];
-  for (let i = 0; i < targets.length; i += 1) {
-    const target = targets[i];
+  const defaultConcurrency = delayMs > 0 ? 1 : Math.min(20, targets.length || 1);
+  const concurrency = Math.max(1, Math.min(20, Number(flags.concurrency || defaultConcurrency)));
+  console.log(`[push] Sending ${targets.length} account(s) in parallel (concurrency=${concurrency}).`);
+
+  const results = await runWithConcurrency(targets, concurrency, async (target, idx) => {
     try {
       const backup = loadMuseCookiesBackup(target.accountId, outputDir);
       const res = await sealAndPostMuseSession({
         base: bridge.base,
         key: bridge.key,
         fingerprint: bridge.fingerprint,
+        sessionPath: bridge.sessionPath,
+        authHeader: bridge.authHeader,
+        detiToken,
         cookies: backup.cookies,
         profile: target.label || target.accountId,
         // --deti-account <id>: put this one backup into an existing Deti account of another id (e.g. "default")
@@ -363,22 +372,22 @@ async function cmdPush(flags) {
       console.log(
         `[${target.accountId}] Push ${res.transferred ? "OK" : "FAILED"} (${res.transferred ? `${res.cookieCount} cookies → Deti account ${res.detiAccountId ?? "?"}` : res.reason})`,
       );
-      results.push({ accountId: target.accountId, backupFile: backup.filePath, ...res });
+      if (concurrency === 1 && idx < targets.length - 1 && delayMs > 0) {
+        await sleep(delayMs);
+      }
+      return { accountId: target.accountId, backupFile: backup.filePath, ...res };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.log(`[${target.accountId}] Push ERROR: ${msg}`);
-      results.push({ accountId: target.accountId, transferred: false, reason: msg });
+      return { accountId: target.accountId, transferred: false, reason: msg };
     }
-    if (i < targets.length - 1 && delayMs > 0) {
-      await sleep(delayMs);
-    }
-  }
+  });
 
   console.log("\n=== Push Summary ===");
   console.log(JSON.stringify(results, null, 2));
 }
 
-async function transferMuseSession(loginRes, acc, { bridge, detiUrl, transferMode }) {
+async function transferMuseSession(loginRes, acc, { bridge, detiUrl, detiToken, transferMode }) {
   if (transferMode === "extension") {
     return transferViaLoadedDetiBridgeExtension(loginRes.context, { detiUrl });
   }
@@ -387,6 +396,7 @@ async function transferMuseSession(loginRes, acc, { bridge, detiUrl, transferMod
     accountId: acc.accountId,
     label: acc.email,
     detiUrl,
+    detiToken,
     bridge,
     page: loginRes.page,
   });
@@ -415,6 +425,7 @@ async function cmdLogin(flags) {
   const stepDelayMs = Math.max(0, Number(flags["step-delay"] ?? 1500));
   const staggerMs = Math.max(0, Number(flags["stagger-ms"] ?? 2000));
   const detiUrl = typeof flags["deti-url"] === "string" ? flags["deti-url"] : undefined;
+  const detiToken = typeof flags["deti-token"] === "string" ? flags["deti-token"] : undefined;
   const transferMode = ["api", "extension", "auto"].includes(flags["transfer-mode"])
     ? flags["transfer-mode"]
     : "auto";
@@ -427,7 +438,7 @@ async function cmdLogin(flags) {
   const defaultConcurrency = selected.length > 1 ? Math.min(3, selected.length) : 1;
   const concurrency = Math.max(1, Math.min(10, Number(flags.concurrency || defaultConcurrency)));
 
-  const bridge = await discoverDetiBridge({ detiUrl });
+  const bridge = await discoverDetiBridge({ detiUrl, detiToken });
   if (!bridge) {
     const expected = resolveDetiBase(detiUrl) || DEFAULT_DETI_BASE;
     console.warn(
@@ -529,9 +540,12 @@ async function cmdLogin(flags) {
       }
 
       const backup = await exportMuseCookiesBackup(loginRes.context, acc.accountId, DEFAULT_OUTPUT_DIR);
+      const runTransfer = () => transferMuseSession(loginRes, acc, { bridge, detiUrl, detiToken, transferMode });
       const bridgeRes =
         bridge || transferMode === "extension"
-          ? await bridgeMutex(() => transferMuseSession(loginRes, acc, { bridge, detiUrl, transferMode }))
+          ? transferMode === "extension"
+            ? await bridgeMutex(runTransfer)
+            : await runTransfer()
           : { transferred: false, reason: "Deti Admin Bridge not running" };
 
       log(

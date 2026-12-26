@@ -29,8 +29,13 @@ export function isProxyLike(value) {
   return /^[^:\s]+:\d{2,5}(?::|$)/.test(v);
 }
 
+export function isEmailInboxUrl(value) {
+  const v = String(value || "").trim();
+  return /^https?:\/\/[^\s]+$/i.test(v);
+}
+
 /**
- * Parse lines of `email|password|totpSecret|[proxy|tag]|[accountId]`.
+ * Parse lines of `email|password|totpSecretOrInboxUrl|[proxy|tag]|[accountId]`.
  * @param {string} text
  */
 export function parseAccountsText(text) {
@@ -43,13 +48,18 @@ export function parseAccountsText(text) {
     if (!raw || raw.startsWith("#")) continue;
 
     const parts = raw.split("|").map((p) => p.trim());
-    const [email, password, totpSecret, col4 = "", col5 = ""] = parts;
+    const [email, password, col3 = "", col4 = "", col5 = ""] = parts;
     if (!email || !password) {
-      throw new Error(`Invalid account format on line ${i + 1}: expected email|password|2fa|`);
+      throw new Error(`Invalid account format on line ${i + 1}: expected email|password|2fa_or_inbox_url|`);
     }
 
+    const col3IsInboxUrl = isEmailInboxUrl(col3);
+    const col4IsInboxUrl = isEmailInboxUrl(col4) && !isProxyLike(col4);
+    const emailInboxUrl = col3IsInboxUrl ? col3 : col4IsInboxUrl ? col4 : "";
+    const totpSecret = col3IsInboxUrl ? "" : col3.replace(/[\s-]+/g, "").toUpperCase();
+
     const proxy = isProxyLike(col4) ? col4 : isProxyLike(col5) ? col5 : "";
-    const tag = col4 && !isProxyLike(col4) ? col4 : "";
+    const tag = col4 && !isProxyLike(col4) && !col4IsInboxUrl ? col4 : "";
     const optionalAccountId =
       col5 && !isProxyLike(col5) ? col5 : "";
 
@@ -68,7 +78,8 @@ export function parseAccountsText(text) {
       line: i + 1,
       email,
       password,
-      totpSecret: (totpSecret || "").replace(/[\s-]+/g, "").toUpperCase(),
+      totpSecret,
+      ...(emailInboxUrl ? { emailInboxUrl } : {}),
       proxy,
       ...(tag ? { tag } : {}),
       accountId,
@@ -105,6 +116,7 @@ export function maskAccount(account) {
     profileName: account.profileName,
     email: account.email,
     has2fa: Boolean(account.totpSecret),
+    ...(account.emailInboxUrl ? { hasEmailInbox: true } : {}),
     proxy: maskedProxy || undefined,
   };
 }

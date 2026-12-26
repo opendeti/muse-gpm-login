@@ -79,6 +79,7 @@ export class GpmMcpClient {
     this.sessionId = null;
     this.nextId = 1;
     this.initialized = false;
+    this._initPromise = null;
   }
 
   async rpc(method, params = {}, timeoutMs = 60_000) {
@@ -134,13 +135,22 @@ export class GpmMcpClient {
 
   async initialize() {
     if (this.initialized) return;
-    const result = await this.rpc("initialize", {
-      protocolVersion: "2025-03-26",
-      capabilities: {},
-      clientInfo: { name: "deti-muse-gpm-login", version: "0.1.0" },
-    });
-    this.initialized = true;
-    return result;
+    if (!this._initPromise) {
+      this._initPromise = this.rpc("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "deti-muse-gpm-login", version: "0.1.0" },
+      })
+        .then((result) => {
+          this.initialized = true;
+          return result;
+        })
+        .catch((err) => {
+          this._initPromise = null;
+          throw err;
+        });
+    }
+    return this._initPromise;
   }
 
   async callTool(name, args = {}, timeoutMs = 60_000) {
@@ -192,9 +202,12 @@ export class GpmMcpClient {
     return res?.data || res;
   }
 
-  async ensureProfile({ name, groupId, browserVersion, rawProxy, note }) {
-    const existingList = await this.listProfiles(name);
-    const existing = existingList.find((p) => p.name === name);
+  async ensureProfile({ name, groupId, browserVersion, rawProxy, note, existingMap }) {
+    let existing = existingMap ? existingMap.get(name) : undefined;
+    if (!existingMap) {
+      const existingList = await this.listProfiles(name);
+      existing = existingList.find((p) => p.name === name);
+    }
     if (existing) {
       const needsUpdate =
         (rawProxy !== undefined && rawProxy !== "" && existing.raw_proxy !== rawProxy) ||

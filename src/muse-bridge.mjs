@@ -23,6 +23,8 @@ export const MUSE_SITE = SITES.find((site) => site.id === "muse-ai") || {
 export const MUSE_COOKIE_DOMAINS = MUSE_SITE.domains;
 export const DEFAULT_CONNECT_TIMEOUT_MS = 60_000;
 export const DEFAULT_LOOKUP_TIMEOUT_MS = 1_500;
+export const DETI_V2_SESSION_KEY_PATH = "/api/media-providers/session-key";
+export const DETI_V2_MUSE_SESSION_PATH = "/api/media-providers/muse-ai/session";
 const DEFAULT_BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
 
@@ -107,11 +109,11 @@ export function playwrightCookiesToChrome(cookies) {
     });
 }
 
-async function fetchJsonWithTimeout(url, fetchImpl = fetch, timeoutMs = DEFAULT_LOOKUP_TIMEOUT_MS) {
+async function fetchJsonWithTimeout(url, fetchImpl = fetch, timeoutMs = DEFAULT_LOOKUP_TIMEOUT_MS, headers = undefined) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetchImpl(url, { signal: controller.signal, cache: "no-store" });
+    const res = await fetchImpl(url, { signal: controller.signal, cache: "no-store", ...(headers ? { headers } : {}) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
   } finally {
@@ -119,39 +121,67 @@ async function fetchJsonWithTimeout(url, fetchImpl = fetch, timeoutMs = DEFAULT_
   }
 }
 
+function resolveDetiAuthHeader(detiToken) {
+  const raw = typeof detiToken === "string" && detiToken.trim() ? detiToken.trim() : process.env.DETI_TOKEN?.trim();
+  if (!raw) return undefined;
+  return raw.startsWith("Bearer ") ? raw : `Bearer ${raw}`;
+}
+
+async function probeDetiBridgeAtBase(base, { fetchImpl, timeoutMs, authHeader }) {
+  const headers = authHeader ? { Authorization: authHeader } : undefined;
+  // Try Deti v1 bridge endpoint first, then fall back to Deti v2 Core media-providers endpoint.
+  const candidates = [
+    { keyPath: SESSION_KEY_PATH, sessionPath: SESSION_PATH, apiVersion: "v1" },
+    { keyPath: DETI_V2_SESSION_KEY_PATH, sessionPath: DETI_V2_MUSE_SESSION_PATH, apiVersion: "v2" },
+  ];
+  for (const candidate of candidates) {
+    try {
+      const answer = await fetchJsonWithTimeout(`${base}${candidate.keyPath}`, fetchImpl, timeoutMs, headers);
+      const parsed = await parseDetiKey(answer?.key);
+      return {
+        base,
+        key: parsed.key,
+        fingerprint: parsed.fingerprint,
+        ttlMs: answer?.ttlMs,
+        changed: false,
+        apiVersion: candidate.apiVersion,
+        sessionPath: candidate.sessionPath,
+        ...(authHeader ? { authHeader } : {}),
+      };
+    } catch {
+      // Try next endpoint candidate
+    }
+  }
+  return null;
+}
+
 /**
- * Discover Deti Admin's local bridge endpoint (`/api/bridge/session-key`) and public sealing key.
+ * Discover Deti Admin's local bridge endpoint (`/api/bridge/session-key` or Deti v2
+ * `/api/media-providers/session-key`) and public sealing key.
  * When `detiUrl` (or `DETI_URL` / `DETI_WEB_PORT`) is set, probes only that address; otherwise
- * probes `DEFAULT_DETI_BASE` (`http://127.0.0.1:7979`).
+ * probes `DEFAULT_DETI_BASE` (`http://127.0.0.1:7979`) and Deti v2 default (`http://127.0.0.1:3840`).
  *
- * @param {{ detiUrl?: string, fetchImpl?: typeof fetch, timeoutMs?: number }} [opts]
+ * @param {{ detiUrl?: string, detiToken?: string, fetchImpl?: typeof fetch, timeoutMs?: number }} [opts]
  */
 export async function discoverDetiBridge(opts = {}) {
   const fetchImpl = opts.fetchImpl || fetch;
   const timeoutMs = opts.timeoutMs || DEFAULT_LOOKUP_TIMEOUT_MS;
   const explicitBase = resolveDetiBase(opts.detiUrl);
+  const authHeader = resolveDetiAuthHeader(opts.detiToken);
 
   if (explicitBase) {
-    try {
-      const answer = await fetchJsonWithTimeout(`${explicitBase}${SESSION_KEY_PATH}`, fetchImpl, timeoutMs);
-      const parsed = await parseDetiKey(answer?.key);
-      return {
-        base: explicitBase,
-        key: parsed.key,
-        fingerprint: parsed.fingerprint,
-        ttlMs: answer?.ttlMs,
-        changed: false,
-      };
-    } catch {
-      return null;
-    }
+    return probeDetiBridgeAtBase(explicitBase, { fetchImpl, timeoutMs, authHeader });
   }
 
   const found = await findLocalDeti({
     saved: null,
-    fetchJson: (url) => fetchJsonWithTimeout(url, fetchImpl, timeoutMs),
+    fetchJson: (url) => fetchJsonWithTimeout(url, fetchImpl, timeoutMs, authHeader ? { Authorization: authHeader } : undefined),
   });
-  return found || null;
+  if (found) {
+    return { ...found, apiVersion: "v1", sessionPath: SESSION_PATH, ...(authHeader ? { authHeader } : {}) };
+  }
+
+  return probeDetiBridgeAtBase("http://127.0.0.1:3840", { fetchImpl, timeoutMs, authHeader });
 }
 
 /**
@@ -188,10 +218,14 @@ export async function sealAndPostMuseSession(opts) {
     profile,
     accountId,
     label,
+    sessionPath = SESSION_PATH,
+    authHeader,
+    detiToken,
     fetchImpl = fetch,
     timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
     maxRateLimitRetries = 2,
   } = opts;
+  const resolvedAuthHeader = authHeader || resolveDetiAuthHeader(detiToken);
 
   const filtered = cookiesForSite(MUSE_SITE, playwrightCookiesToChrome(cookies));
   if (filtered.length === 0) {
@@ -216,9 +250,12 @@ export async function sealAndPostMuseSession(opts) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const response = await fetchImpl(`${base}${SESSION_PATH}`, {
+      const response = await fetchImpl(`${base}${sessionPath}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(resolvedAuthHeader ? { Authorization: resolvedAuthHeader } : {}),
+        },
         // name the Deti account: without it Deti puts every session into its default account (each push replaces the last)
         body: JSON.stringify({
           session: sealed.text,
@@ -238,12 +275,18 @@ export async function sealAndPostMuseSession(opts) {
       }
 
       if (response.ok && answer?.ok === true) {
+        const detiAccountId =
+          typeof answer.accountId === "string"
+            ? answer.accountId
+            : typeof answer?.login?.accountId === "string"
+              ? answer.login.accountId
+              : undefined;
         return {
           transferred: true,
           mode: "api",
           base,
           fingerprint: fingerprint || undefined,
-          detiAccountId: typeof answer.accountId === "string" ? answer.accountId : undefined,
+          detiAccountId,
           cookieCount: sealed.cookieCount,
           expiresAt: sealed.expiresAt,
         };
@@ -288,7 +331,9 @@ export async function sealAndPostMuseSession(opts) {
  * }} [opts]
  */
 export async function transferViaDetiBridgeApi(context, opts = {}) {
-  const bridge = opts.bridge || (await discoverDetiBridge({ detiUrl: opts.detiUrl, fetchImpl: opts.fetchImpl }));
+  const bridge =
+    opts.bridge ||
+    (await discoverDetiBridge({ detiUrl: opts.detiUrl, detiToken: opts.detiToken, fetchImpl: opts.fetchImpl }));
   if (!bridge) {
     const target = resolveDetiBase(opts.detiUrl) || DEFAULT_DETI_BASE;
     return {
@@ -308,6 +353,9 @@ export async function transferViaDetiBridgeApi(context, opts = {}) {
     base: bridge.base,
     key: bridge.key,
     fingerprint: bridge.fingerprint,
+    sessionPath: bridge.sessionPath,
+    authHeader: bridge.authHeader,
+    detiToken: opts.detiToken,
     cookies: allCookies,
     browser: browserUa,
     profile: opts.label || opts.accountId || "Chrome",

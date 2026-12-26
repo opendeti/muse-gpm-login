@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { chromium } from "playwright-core";
+import { isTempMailPlusAccount, listTempMailPlus, waitForTempMailPlusCode } from "./tempmail-plus.mjs";
 import { getFreshTotp } from "./totp.mjs";
 
 const MUSE_URL = "https://muse.ai/";
@@ -54,9 +55,12 @@ export async function isMuseWorkspaceReady(page) {
  * Detect CAPTCHA, anti-bot challenge, or phone/email verification that requires human action.
  * Never attempts to solve or bypass challenges.
  */
-async function detectHumanChallenge(page) {
+async function detectHumanChallenge(page, { allowEmailCode = false } = {}) {
   const url = page.url();
-  if (/checkpoint|challenge|recaptcha|captcha|verify/i.test(url)) {
+  if (/checkpoint|challenge|recaptcha|captcha/i.test(url)) {
+    return `Verification/challenge URL detected (${url})`;
+  }
+  if (!allowEmailCode && /verify/i.test(url)) {
     return `Verification/challenge URL detected (${url})`;
   }
 
@@ -68,12 +72,14 @@ async function detectHumanChallenge(page) {
   }
 
   const text = await readPageText(page);
-  if (
-    /verify you(?:'|’)re human|i(?:'|’)m not a robot|security check|confirm your identity|enter the code we sent to your (?:phone|email)/i.test(
-      text,
-    )
-  ) {
+  if (/verify you(?:'|’)re human|i(?:'|’)m not a robot|security check|confirm your identity/i.test(text)) {
     return "Human / identity verification prompt detected";
+  }
+  if (/enter the code we sent to your phone/i.test(text)) {
+    return "Phone verification prompt detected";
+  }
+  if (!allowEmailCode && /enter the code we sent to your email/i.test(text)) {
+    return "Email verification prompt detected";
   }
   return null;
 }
@@ -140,6 +146,17 @@ async function collectPageElements(page) {
 }
 
 export async function inspectMuseViaCdp({ websocketDebuggingUrl, accountId = "inspect", diagnosticsDir }) {
+  const canUseTempMail = !account.totpSecret && isTempMailPlusAccount(account);
+  const seenMailIds = new Set();
+  if (canUseTempMail) {
+    const existingMails = await listTempMailPlus(account.email, { limit: 15 }).catch(() => []);
+    for (const item of existingMails) {
+      if (item?.mail_id !== undefined && item?.mail_id !== null) {
+        seenMailIds.add(String(item.mail_id));
+      }
+    }
+  }
+
   const browser = await chromium.connectOverCDP(websocketDebuggingUrl);
   try {
     const context = browser.contexts()[0] || (await browser.newContext());
@@ -253,6 +270,17 @@ export async function loginMuseViaCdp(opts) {
     log = console.log,
   } = opts;
 
+  const canUseTempMail = !account.totpSecret && isTempMailPlusAccount(account);
+  const seenMailIds = new Set();
+  if (canUseTempMail) {
+    const existingMails = await listTempMailPlus(account.email, { limit: 15 }).catch(() => []);
+    for (const item of existingMails) {
+      if (item?.mail_id !== undefined && item?.mail_id !== null) {
+        seenMailIds.add(String(item.mail_id));
+      }
+    }
+  }
+
   const browser = await chromium.connectOverCDP(websocketDebuggingUrl);
   const context = browser.contexts()[0] || (await browser.newContext());
   const page = context.pages()[0] || (await context.newPage());
@@ -353,14 +381,15 @@ export async function loginMuseViaCdp(opts) {
   let passwordSubmitted = false;
   let twoFactorMethodSubmitted = false;
   let totpSubmittedAt = 0;
+  let emailOtpSubmittedAt = 0;
   let challenge = null;
 
-  for (let step = 0; step < 16; step += 1) {
+  for (let step = 0; step < 18; step += 1) {
     if (await isMuseWorkspaceReady(page)) {
       return { browser, context, page, status: "authenticated" };
     }
 
-    challenge = await detectHumanChallenge(page);
+    challenge = await detectHumanChallenge(page, { allowEmailCode: canUseTempMail });
     if (challenge) break;
 
     // 0. If Meta shows saved-account chooser ("Dùng điện thoại hoặc email"), switch to manual email entry
@@ -455,7 +484,7 @@ export async function loginMuseViaCdp(opts) {
       }
     }
 
-    // 5. 2FA TOTP step (only when Use password button is NOT present)
+    // 5. 2FA TOTP step or Email OTP step (via tempmail.plus when no TOTP secret is provided)
     const totpLoc = await findFirstActionable(page, totpSelectors, true);
     if (totpLoc && account.totpSecret && Date.now() - totpSubmittedAt > 8000) {
       await humanPause(stepDelayMs * 0.7);
@@ -481,6 +510,34 @@ export async function loginMuseViaCdp(opts) {
       continue;
     }
 
+    if (totpLoc && canUseTempMail && Date.now() - emailOtpSubmittedAt > 12_000) {
+      log(`  [email-otp] Waiting for verification code in tempmail.plus (${account.email})...`);
+      const mailCode = await waitForTempMailPlusCode(account.email, {
+        seenMailIds,
+        timeoutMs: 45_000,
+        pollIntervalMs: 2_500,
+        log,
+      });
+      if (mailCode?.code) {
+        log(`  [email-otp] Entering email code ${mailCode.code}...`);
+        await fillReactInput(page, totpLoc, mailCode.code);
+        await humanPause(stepDelayMs * 0.6);
+        await clickFirstVisible(page, [
+          'button[type="submit"]',
+          'button:has-text("Continue")',
+          'button:has-text("Verify")',
+          'button:has-text("Submit")',
+          'button:has-text("Xác nhận")',
+          'button:has-text("Tiếp tục")',
+          'button:has-text("Tiếp")',
+        ]);
+        emailOtpSubmittedAt = Date.now();
+        await humanPause(stepDelayMs * 2.2);
+        continue;
+      }
+      log(`  [email-otp] No verification code arrived in tempmail.plus within 45s for ${account.email}.`);
+    }
+
     await humanPause(stepDelayMs);
   }
 
@@ -493,7 +550,7 @@ export async function loginMuseViaCdp(opts) {
       return { browser, context, page, status: "authenticated" };
     }
 
-    const currentChallenge = await detectHumanChallenge(page);
+    const currentChallenge = await detectHumanChallenge(page, { allowEmailCode: canUseTempMail });
     if (!notifiedHuman) {
       notifiedHuman = true;
       if (diagnosticsDir) {

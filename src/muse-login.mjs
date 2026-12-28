@@ -399,8 +399,8 @@ export async function loginMuseViaCdp(opts) {
       continue;
     }
 
-    // 1. If Muse defaulted to email-OTP ("Dùng mật khẩu"), switch to password login
-    if (await clickFirstVisible(page, usePasswordSelectors)) {
+    // 1. If Muse defaulted to email-OTP ("Dùng mật khẩu"), switch to password login ONLY when we have a password
+    if (account.password && (await clickFirstVisible(page, usePasswordSelectors))) {
       log("  [auth] Switched from email code prompt to password login.");
       await humanPause(stepDelayMs * 1.4);
       continue;
@@ -439,8 +439,8 @@ export async function loginMuseViaCdp(opts) {
       }
     }
 
-    // 3. Password step
-    const pwLoc = await findFirstActionable(page, passwordSelectors, true);
+    // 3. Password step (only when password is supplied)
+    const pwLoc = account.password ? await findFirstActionable(page, passwordSelectors, true) : null;
     if (pwLoc && !passwordSubmitted) {
       await humanPause(stepDelayMs * 0.7);
       await fillReactInput(page, pwLoc, account.password);
@@ -461,7 +461,7 @@ export async function loginMuseViaCdp(opts) {
       await humanPause(stepDelayMs * 0.7);
       await fillReactInput(page, emailLoc, account.email);
       await humanPause(stepDelayMs * 0.6);
-      const pwAlso = await findFirstActionable(page, passwordSelectors, true);
+      const pwAlso = account.password ? await findFirstActionable(page, passwordSelectors, true) : null;
       if (pwAlso) {
         await fillReactInput(page, pwAlso, account.password);
         passwordSubmitted = true;
@@ -520,7 +520,16 @@ export async function loginMuseViaCdp(opts) {
       });
       if (mailCode?.code) {
         log(`  [email-otp] Entering email code ${mailCode.code}...`);
-        await fillReactInput(page, totpLoc, mailCode.code);
+        // Handle both single OTP input and 6 separate single-character OTP boxes
+        const otpBoxes = page.locator('input[maxlength="1"]:visible, input[inputmode="numeric"]:visible');
+        const boxCount = await otpBoxes.count().catch(() => 0);
+        if (boxCount >= mailCode.code.length && boxCount <= 8) {
+          for (let ci = 0; ci < mailCode.code.length; ci += 1) {
+            await fillReactInput(page, otpBoxes.nth(ci), mailCode.code[ci]);
+          }
+        } else {
+          await fillReactInput(page, totpLoc, mailCode.code);
+        }
         await humanPause(stepDelayMs * 0.6);
         await clickFirstVisible(page, [
           'button[type="submit"]',

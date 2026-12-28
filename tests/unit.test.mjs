@@ -464,16 +464,27 @@ test("parseAccountsText handles non-2FA tempmail.plus inbox URLs and tempmail-pl
     [
       "pauljonesag1722w@mailto.plus|Pass123!|https://tempmail.plus/en/#!",
       "emilydaviscn8cyhz@merepost.com|Pass456!|https://tempmail.plus/en/#!|1.2.3.4:8080:u:p",
+      "pbdnhk4uicv@any.pink|https://tempmail.plus/en/?pbdnhk4uicv@any.pink",
+      "hn4tg5qws97@fextemp.com|https://tempmail.plus/en/?hn4tg5qws97@fextemp.com|5.6.7.8:3128:u:p",
     ].join("\n"),
   );
-  assert.equal(parsed.length, 2);
+  assert.equal(parsed.length, 4);
   assert.equal(parsed[0].totpSecret, "");
   assert.equal(parsed[0].emailInboxUrl, "https://tempmail.plus/en/#!");
   assert.equal(parsed[0].proxy, "");
   assert.equal(parsed[1].totpSecret, "");
   assert.equal(parsed[1].emailInboxUrl, "https://tempmail.plus/en/#!");
   assert.equal(parsed[1].proxy, "1.2.3.4:8080:u:p");
+  assert.equal(parsed[2].password, "");
+  assert.equal(parsed[2].totpSecret, "");
+  assert.equal(parsed[2].emailInboxUrl, "https://tempmail.plus/en/?pbdnhk4uicv@any.pink");
+  assert.equal(parsed[2].proxy, "");
+  assert.equal(parsed[3].password, "");
+  assert.equal(parsed[3].proxy, "5.6.7.8:3128:u:p");
   assert.equal(isTempMailPlusAccount(parsed[0]), true);
+  assert.equal(isTempMailPlusAccount(parsed[2]), true);
+  assert.equal(isTempMailPlusAccount({ email: "demo@any.pink" }), true);
+  assert.equal(isTempMailPlusAccount({ email: "demo@fextemp.com" }), true);
   assert.equal(isTempMailPlusAccount({ email: "demo@fexpost.com" }), true);
   assert.equal(isTempMailPlusAccount({ email: "demo@gmail.com" }), false);
 

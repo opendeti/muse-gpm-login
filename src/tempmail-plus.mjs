@@ -8,7 +8,7 @@ export function isTempMailPlusAccount(account) {
   const inbox = String(account?.emailInboxUrl || "").toLowerCase();
   if (inbox.includes("tempmail.plus")) return true;
   const email = String(account?.email || "").toLowerCase();
-  return /@(?:mailto\.plus|fexpost\.com|fexbox\.org|fexbox\.ru|mailbox\.in\.ua|rover\.info|inpwa\.com|intopwa\.com|tofeat\.com|chitthi\.in|merepost\.com)$/i.test(
+  return /@(?:mailto\.plus|fexpost\.com|fexbox\.org|fexbox\.ru|fextemp\.com|any\.pink|mailbox\.in\.ua|rover\.info|inpwa\.com|intopwa\.com|tofeat\.com|chitthi\.in|merepost\.com)$/i.test(
     email,
   );
 }

@@ -48,20 +48,44 @@ export function parseAccountsText(text) {
     if (!raw || raw.startsWith("#")) continue;
 
     const parts = raw.split("|").map((p) => p.trim());
-    const [email, password, col3 = "", col4 = "", col5 = ""] = parts;
-    if (!email || !password) {
-      throw new Error(`Invalid account format on line ${i + 1}: expected email|password|2fa_or_inbox_url|`);
+    const [email, col2 = "", col3 = "", col4 = "", col5 = ""] = parts;
+    if (!email) {
+      throw new Error(`Invalid account format on line ${i + 1}: expected email|password|2fa_or_inbox_url| or email|inbox_url`);
     }
 
-    const col3IsInboxUrl = isEmailInboxUrl(col3);
-    const col4IsInboxUrl = isEmailInboxUrl(col4) && !isProxyLike(col4);
-    const emailInboxUrl = col3IsInboxUrl ? col3 : col4IsInboxUrl ? col4 : "";
-    const totpSecret = col3IsInboxUrl ? "" : col3.replace(/[\s-]+/g, "").toUpperCase();
+    const col2IsInboxUrl = isEmailInboxUrl(col2);
+    const password = col2IsInboxUrl ? "" : col2;
+    const rest = col2IsInboxUrl ? [col3, col4, col5] : [col3, col4, col5];
+    const [r1 = "", r2 = "", r3 = ""] = rest;
 
-    const proxy = isProxyLike(col4) ? col4 : isProxyLike(col5) ? col5 : "";
-    const tag = col4 && !isProxyLike(col4) && !col4IsInboxUrl ? col4 : "";
-    const optionalAccountId =
-      col5 && !isProxyLike(col5) ? col5 : "";
+    if (!password && !col2IsInboxUrl && !isEmailInboxUrl(r1)) {
+      throw new Error(`Invalid account format on line ${i + 1}: expected password or inbox URL`);
+    }
+
+    const r1IsInboxUrl = !col2IsInboxUrl && isEmailInboxUrl(r1);
+    const r2IsInboxUrl = !col2IsInboxUrl && isEmailInboxUrl(r2) && !isProxyLike(r2);
+    const emailInboxUrl = col2IsInboxUrl ? col2 : r1IsInboxUrl ? r1 : r2IsInboxUrl ? r2 : "";
+    const totpSecret = col2IsInboxUrl || r1IsInboxUrl ? "" : r1.replace(/[\s-]+/g, "").toUpperCase();
+
+    const proxy = col2IsInboxUrl
+      ? isProxyLike(r1)
+        ? r1
+        : isProxyLike(r2)
+          ? r2
+          : ""
+      : isProxyLike(r2)
+        ? r2
+        : isProxyLike(r3)
+          ? r3
+          : "";
+    const tag = !col2IsInboxUrl && r2 && !isProxyLike(r2) && !r2IsInboxUrl ? r2 : "";
+    const optionalAccountId = col2IsInboxUrl
+      ? r2 && !isProxyLike(r2)
+        ? r2
+        : ""
+      : r3 && !isProxyLike(r3)
+        ? r3
+        : "";
 
     let accountId = (optionalAccountId || deriveAccountId(email)).toLowerCase();
     if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(accountId)) {
